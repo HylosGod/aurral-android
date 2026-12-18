@@ -1,0 +1,362 @@
+package org.aurral.app.web
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Log
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import org.aurral.app.cache.MediaCache
+import org.aurral.app.cache.OfflineBridge
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.aurral.app.playback.PlaybackController
+import org.aurral.app.playback.PlaybackService
+import org.json.JSONObject
+import kotlin.coroutines.resume
+
+/**
+ * This WebView reports the right window size but can keep a 0-height layout
+ * root (observed after rotation on Android 17), which renders as a black
+ * screen. Pinning html/body/app-shell to the real innerHeight fixes it, and
+ * the resize handler keeps it correct in both orientations.
+ */
+private const val PIN_VIEWPORT_HEIGHT_SCRIPT = """
+(() => {
+  const pin = () => {
+    const h = window.innerHeight;
+    if (!h) return;
+    document.documentElement.style.height = h + 'px';
+    document.documentElement.style.overflow = 'auto';
+    document.body.style.height = h + 'px';
+    const shell = document.querySelector('.app-shell');
+    if (shell) { shell.style.height = h + 'px'; shell.style.minHeight = h + 'px'; }
+  };
+  pin();
+  setTimeout(pin, 500);
+  setTimeout(pin, 2000);
+  if (!window.__aurralViewportPinned) {
+    window.__aurralViewportPinned = true;
+    window.addEventListener('resize', pin);
+  }
+})();
+"""
+
+/**
+ * The app surface: the server's own UI with no browser chrome. Links to other
+ * sites leave for the system browser; the hardware back button walks the
+ * in-app history and only then leaves the app.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun AurralWebScreen(
+    serverUrl: String,
+    onDisconnect: () -> Unit,
+    onChangeServer: () -> Unit,
+    openPath: String? = null,
+) {
+    val context = LocalContext.current
+    var webView by remember { mutableStateOf<WebView?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    val failures = remember { mutableListOf<Long>() }
+    val serverOrigin = remember(serverUrl) { Uri.parse(serverUrl) }
+    // Played audio is kept on disk and served locally afterwards.
+    val mediaCache = remember(context) { MediaCache(context) }
+    // Repeated network failures (the server is gone) end the retry loop with
+    // a native screen instead of an endless spinner.
+    fun noteFailure(message: String) {
+        val now = System.currentTimeMillis()
+        failures.add(now)
+        failures.removeAll { now - it > 30_000 }
+        if (failures.size >= 8) loadError = message
+    }
+    // A tapped notification opens the page it points at (e.g. approvals).
+    LaunchedEffect(openPath, webView) {
+        if (!openPath.isNullOrBlank() && webView != null) {
+            webView?.loadUrl(serverUrl.trimEnd('/') + openPath)
+        }
+    }
+    val microphonePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) webView?.reload()
+    }
+    // Back at the app's root: offer server settings instead of just leaving.
+    var showRootMenu by remember { mutableStateOf(false) }
+    if (showRootMenu) {
+        AlertDialog(
+            onDismissRequest = { showRootMenu = false },
+            title = { Text("Aurral") },
+            text = { Text("Change the server address or the tailnet key, or leave the app.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRootMenu = false
+                    onChangeServer()
+                }) { Text("Server settings") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showRootMenu = false
+                    (context as? Activity)?.finish()
+                }) { Text("Exit") }
+            },
+        )
+    }
+
+    // Mirror the web player into the media notification / lock screen and keep
+    // the process alive while audio plays in the background.
+    LaunchedEffect(webView) {
+        val view = webView ?: return@LaunchedEffect
+        PlaybackController.attach(view)
+        try {
+            while (true) {
+                val raw = suspendCancellableCoroutine<String?> { continuation ->
+                    view.evaluateJavascript(
+                        "window.__aurralNativePlayer ? window.__aurralNativePlayer.getState() : null",
+                    ) { value -> continuation.resume(value) }
+                }
+                if (raw != null && raw != "null") {
+                    runCatching {
+                        val state = JSONObject(raw)
+                        PlaybackService.update(
+                            context,
+                            PlaybackService.State(
+                                title = state.optString("title"),
+                                artist = state.optString("artist"),
+                                album = state.optString("album"),
+                                artworkUrl = state.optString("artwork"),
+                                playing = state.optBoolean("playing"),
+                                liked = state.optBoolean("liked"),
+                                positionMs = state.optLong("positionMs"),
+                                durationMs = state.optLong("durationMs"),
+                            ),
+                        )
+                    }
+                }
+                delay(2000)
+            }
+        } finally {
+            PlaybackController.detach(view)
+        }
+    }
+
+    BackHandler {
+        val view = webView
+        if (view?.canGoBack() == true) view.goBack() else showRootMenu = true
+    }
+
+    // When the screen really goes away, release the WebView explicitly (it
+    // holds native memory until a GC) - and flush cookies first, or the
+    // server session is lost with it.
+    DisposableEffect(Unit) {
+        onDispose {
+            val view = webView ?: return@onDispose
+            PlaybackController.detach(view)
+            android.webkit.CookieManager.getInstance().flush()
+            view.stopLoading()
+            view.loadUrl("about:blank")
+            view.removeAllViews()
+            view.destroy()
+            webView = null
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0A0A))) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        userAgentString = "$userAgentString AurralAndroid/0.1"
+                    }
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    // The server UI can save audio for offline replay as
+                    // window.AurralOffline (primitives only).
+                    addJavascriptInterface(
+                        OfflineBridge(mediaCache) {
+                            CookieManager.getInstance().getCookie(serverUrl)
+                        },
+                        "AurralOffline",
+                    )
+                    webChromeClient = object : WebChromeClient() {
+                        // Page console errors show up in logcat (and DevTools).
+                        override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                            Log.d(
+                                "AurralWeb",
+                                "${message.message()} @ ${message.sourceId()}:${message.lineNumber()}",
+                            )
+                            return true
+                        }
+
+                        // Only the connected server may use the microphone (the
+                        // "Identify music" feature); everything else is denied.
+                        override fun onPermissionRequest(request: PermissionRequest) {
+                            val fromServer =
+                                request.origin.toString().trimEnd('/') ==
+                                    serverOrigin.toString().trimEnd('/')
+                            val wantsAudio =
+                                request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                            if (!fromServer || !wantsAudio) {
+                                request.deny()
+                                return
+                            }
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                            } else {
+                                microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                request.deny()
+                            }
+                        }
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            loadError = null
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            loading = false
+                            view?.evaluateJavascript(PIN_VIEWPORT_HEIGHT_SCRIPT, null)
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            val message =
+                                error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                    ?: "The server could not be reached"
+                            noteFailure(message)
+                            if (request?.isForMainFrame != true) return
+                            loading = false
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val target = request ?: return null
+                            mediaCache.intercept(target)?.let { return it }
+                            // First play: stream normally and keep a copy for next time.
+                            mediaCache.prefetch(
+                                target.url.toString(),
+                                CookieManager.getInstance().getCookie(serverUrl),
+                            )
+                            return null
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val target = request?.url ?: return false
+                            val sameServer =
+                                target.host == serverOrigin.host &&
+                                    (target.port == serverOrigin.port || target.port <= 0)
+                            if (sameServer) return false
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, target).addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK,
+                                ),
+                            )
+                            return true
+                        }
+                    }
+                    loadUrl(serverUrl)
+                    webView = this
+                }
+            },
+            update = { view ->
+                if (view.url == null) view.loadUrl(serverUrl)
+            },
+        )
+        if (loading) {
+            LinearProgressIndicator(
+                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        // A silent black screen is never the answer: show what failed.
+        loadError?.let { errorText ->
+            Column(
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("Couldn't open your server", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    errorText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 16.dp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        failures.clear()
+                        loadError = null
+                        loading = true
+                        webView?.reload()
+                    }) { Text("Retry") }
+                    Button(onClick = onChangeServer) { Text("Change server") }
+                }
+            }
+        }
+    }
+    // onDisconnect is wired from the app-level overflow menu in a later pass.
+    @Suppress("UNUSED_EXPRESSION")
+    onDisconnect
+}
