@@ -1,0 +1,29 @@
+name: Aurral
+options:
+  bundleIdPrefix: org.aurral
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+targets:
+  Aurral:
+    type: application
+    platform: iOS
+    sources:
+      - path: AurralApp
+        excludes:
+          - Info.plist
+    info:
+      path: AurralApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.aurral.app
+        PRODUCT_NAME: Aurral
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: AurralApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
